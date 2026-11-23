@@ -95,7 +95,7 @@ def comparar_observacao_preexistente(observacao, referencia=None):
     texto = str(observacao.get('texto') or '')
     resultado = {'valor_atual': texto, 'valor_alvo': prova['texto'] if comprovada else None,
                  'referencia': prova, 'referencia_comprovada': bool(comprovada),
-                 'preservado': bool(observacao.get('localizado') and texto.strip()),
+                 'preservado': bool(observacao.get('localizado') and texto),
                  'validado_como_correto': False, 'alteracao_automatica_autorizada': False,
                  'salvamento_anterior_comprovado': False}
     if not observacao.get('localizado'):
@@ -132,7 +132,7 @@ def planejar_acoes_simplificadas(req, resumo, estado):
     comparacao_obs = None
     if not obs.get('localizado'):
         decisao_obs='revisar_campo_nao_confirmado';bloqueadas.append('Observação: campo não confirmado.')
-    elif str(obs.get('texto') or '').strip():
+    elif obs.get('texto'):
         decisao_obs='preservar_existente';preservados.append('Observação')
         comparacao_obs = comparar_observacao_preexistente(obs, req.get('referencia_observacao_processual'))
         if comparacao_obs['status'] == 'revisar':
@@ -195,22 +195,18 @@ def planejar_acoes_simplificadas(req, resumo, estado):
             'limite_prontidao':'Prontidão refere-se apenas às ações independentes listadas, com identidade do novo download e campos confirmados. Não equivale a conformidade integral nem comprova salvamento. Escrita exige autorização posterior restrita ao requerimento selecionado.'}
 
 
-def ler_observacao_atual_re(driver, wait):
-    """Lê a observação visível antes da edição; em dúvida, retorna localizado=False."""
-    from selenium.webdriver.common.by import By
-    from funcoes_sch import clicar_aba_caracteristicas_tecnicas, entrar_iframe_detalhe_analise
+def ler_observacao_atual_re(driver, wait, *, incluir_controle=False):
+    from controles_acompanhar import aguardar_ajax
+    from funcoes_sch import (clicar_aba_caracteristicas_tecnicas, entrar_iframe_detalhe_analise,
+                            localizar_controles_caracteristicas_tecnicas)
     clicar_aba_caracteristicas_tecnicas(driver, wait)
     entrar_iframe_detalhe_analise(driver, wait)
-    seletores = [
-        "//*[self::label or self::span or self::td][contains(normalize-space(.),'Observação')]/following::textarea[1]",
-        "//textarea[contains(translate(@id,'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz'),'observ')]",
-        "//textarea[contains(translate(@name,'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz'),'observ')]",
-    ]
-    for xpath in seletores:
-        for el in driver.find_elements(By.XPATH, xpath):
-            if el.is_displayed():
-                return {'localizado': True, 'texto': str(el.get_attribute('value') or '')}
-    return {'localizado': False, 'texto': ''}
+    aguardar_ajax(driver, wait)
+    campo = localizar_controles_caracteristicas_tecnicas(driver).get('campo')
+    resultado = {'localizado': campo is not None, 'texto': campo.get_property('value') if campo is not None else ''}
+    if incluir_controle:
+        resultado['controle'] = campo
+    return resultado
 
 
 class SalvamentoCTIndeterminado(RuntimeError):
@@ -219,7 +215,8 @@ class SalvamentoCTIndeterminado(RuntimeError):
         self.resultado_salvamento = resultado
 
 
-def preencher_caracteristicas_conservadoras_re(driver, wait, req, anexos_baixados, dados_pdf):
+def preencher_caracteristicas_conservadoras_re(driver, wait, req, anexos_baixados, dados_pdf,
+                                             *, contexto=None, registro=None, comparacao_cts=None):
     """Usa a função de Em Análise sem substituir observações pré-existentes."""
     from funcoes_sch import (
         preencher_observacao_caracteristicas, decidir_texto_observacao_por_cct,
@@ -228,15 +225,19 @@ def preencher_caracteristicas_conservadoras_re(driver, wait, req, anexos_baixado
     )
     if req.get('_salvamento_ct_pendente'):
         raise SalvamentoCTIndeterminado(req['_salvamento_ct_pendente'])
-    atual = ler_observacao_atual_re(driver, wait)
+    if registro:
+        registro.verificar()
+    atual = ler_observacao_atual_re(driver, wait, incluir_controle=True)
+    if contexto:
+        contexto()
     if not atual['localizado']:
         raise RuntimeError('Campo Observação não confirmado; nenhuma alteração realizada.')
     texto = atual['texto']
     comparacao_obs = (comparar_observacao_preexistente(atual, req.get('referencia_observacao_processual'))
-                      if texto.strip() else None)
+                      if texto else None)
     mudou = False
     analise = {}
-    status_obs = 'preservada' if texto.strip() else 'revisao_manual'
+    status_obs = 'preservada' if texto else 'revisao_manual'
     # Reutiliza as frases de Em Análise. O padrão de radiação restrita
     # também pode ser usado quando SCH e CCT confirmam explicitamente esse
     # tipo; nunca transferir esse fallback para uma ETA sem regra no CCT.
@@ -245,18 +246,21 @@ def preencher_caracteristicas_conservadoras_re(driver, wait, req, anexos_baixado
         normalizar(fonte.get('tipo_produto')) == 'transceptor de radiacao restrita'
         for fonte in (req or {}, dados_pdf)
     )
-    if not texto.strip() and (regra_cct or rr_confirmada):
+    if texto == '' and (regra_cct or rr_confirmada):
         analise = decidir_texto_observacao_por_cct(dados_pdf)
         texto = analise['texto']
-        if not preencher_observacao_caracteristicas(driver, wait, texto):
+        if not preencher_observacao_caracteristicas(driver, wait, texto, controle_validado=atual['controle']):
             raise RuntimeError('Observação não confirmada após preenchimento.')
         mudou = True
         status_obs = 'preenchida'
-    from funcoes_sch import diagnosticar_campo_cts_re
+    from funcoes_sch import avaliar_linhas_cts_re, diagnosticar_campo_cts_re
     evidencia_cts=diagnosticar_campo_cts_re(driver)
+    linhas_cts = avaliar_linhas_cts_re(evidencia_cts.get('linhas_cts') or [],
+                                      req.get('tabela_tecnica_sch'), comparacao_cts, dados_pdf, req)
     if evidencia_cts['status']=='localizado_confirmado':
         titulo = preencher_titulo_caracteristicas_secundarias_se_existir(
             driver=driver, wait=wait, req=req, dados_pdf=dados_pdf,
+            contexto=contexto, conservador=True,
         ) or {}
     else:
         titulo={'status':'nao_aplicavel' if evidencia_cts['status']=='nao_aplicavel_ausencia_confirmada' else 'revisar',
@@ -265,45 +269,35 @@ def preencher_caracteristicas_conservadoras_re(driver, wait, req, anexos_baixado
         titulo['status'] = 'preservado'
     if titulo.get('status') not in {'preservado', 'revisar', 'nao_aplicavel', 'preenchido', 'corrigido'}:
         raise RuntimeError('Não foi possível confirmar CTS; edição interrompida.')
-    mudou_titulo = bool(titulo.get('preenchido') or titulo.get('corrigido'))
+    mudou_titulo = titulo['status'] in {'preenchido', 'corrigido'}
     salvamento = {}
     if mudou or mudou_titulo:
-        req['_salvamento_ct_pendente'] = {'estado_servidor_indeterminado':True,'tentativa_iniciada':True}
-        try:
-            salvamento = salvar_caracteristicas_tecnicas(
-                driver, wait, texto_esperado=texto,
-                titulo_secundario_esperado=titulo.get('titulo_esperado') or '',
-                confirmacao_conservadora=True,
-            ) or {}
-        except Exception as exc:
-            detalhe = dict(req['_salvamento_ct_pendente'], erro=f'{type(exc).__name__}: {exc}',
-                           causa='timeout' if type(exc).__name__=='TimeoutException' else 'erro_apos_reserva_da_tentativa')
-            req['_salvamento_ct_pendente'] = detalhe
-            raise SalvamentoCTIndeterminado(detalhe) from exc
-        if not salvamento.get('salvo') or not salvamento.get('confirmado_apos_salvar'):
-            if salvamento.get('motivo') == 'botao_salvar_nao_encontrado':
-                req.pop('_salvamento_ct_pendente', None)
-                raise RuntimeError('Botão Salvar não encontrado; nenhuma tentativa iniciada.')
-            req['_salvamento_ct_pendente'] = dict(salvamento, estado_servidor_indeterminado=True)
-            raise SalvamentoCTIndeterminado(req['_salvamento_ct_pendente'])
-        verificada = ler_observacao_atual_re(driver, wait)
-        if not verificada['localizado'] or verificada['texto'] != texto:
-            raise SalvamentoCTIndeterminado(req['_salvamento_ct_pendente'])
-        req.pop('_salvamento_ct_pendente', None)
+        campos = tuple(c for c, alterado in (('Observação', mudou), ('CTS', mudou_titulo)) if alterado)
+        salvamento = salvar_caracteristicas_tecnicas(
+            driver, wait, texto_esperado=texto,
+            titulo_secundario_esperado=titulo['titulo_esperado'] if mudou_titulo else '',
+            confirmacao_conservadora=True, contexto=contexto, registro=registro, campos=campos,
+        )
+        if not salvamento.get('confirmado_apos_salvar'):
+            if not salvamento.get('tentativa_iniciada'):
+                raise RuntimeError('Salvar de Características Técnicas não confirmado; nenhuma tentativa iniciada.')
+            raise SalvamentoCTIndeterminado(dict(salvamento, campos=campos))
     titulo = dict(titulo, salvo=bool(mudou_titulo and salvamento.get('salvo')),
                   confirmado_apos_salvar=bool(mudou_titulo and salvamento.get('confirmado_apos_salvar')),
                   operacao_necessaria=mudou_titulo)
+    if linhas_cts:
+        titulo['avaliacao_por_linha'] = linhas_cts
     mensagem_obs = (comparacao_obs['motivo'] if comparacao_obs else
         'Frase aplicável de Em Análise preenchida e confirmada.' if mudou else
         'CCT sem regra segura para Observação deste produto; revisão manual, sem aplicar frase genérica de Radiação Restrita à ETA.')
     return {'status': status_obs, 'texto': texto,
         'observacao': {'status': status_obs, 'comparacao': comparacao_obs,
-            'preexistente': bool(atual['texto'].strip()), 'sem_alteracao': not mudou,
+            'preexistente': bool(atual['texto']), 'sem_alteracao': not mudou,
             'operacao_necessaria': mudou, 'salvo': bool(mudou and salvamento.get('salvo')),
             'confirmado_apos_salvar': bool(mudou and salvamento.get('confirmado_apos_salvar')),
             'mensagem': mensagem_obs},
         'classificacao': analise.get('classificacao') or dados_pdf.get('observacao_classificacao') or '',
-        'origem': analise.get('origem') or ('existente_sch' if atual['texto'].strip() else 'revisao_manual'),
+        'origem': analise.get('origem') or ('existente_sch' if atual['texto'] else 'revisao_manual'),
         'motivos': analise.get('motivos') or [],
         'preenchido_automaticamente': mudou,
         'titulo_caracteristicas_secundarias': titulo,
@@ -313,10 +307,10 @@ def preencher_caracteristicas_conservadoras_re(driver, wait, req, anexos_baixado
         'mensagem': mensagem_obs}
 
 
-def preencher_acompanhamento_seguro_re(driver, wait, frase):
+def preencher_acompanhamento_seguro_re(driver, wait, frase, *, contexto=None, registro=None):
     """Substitui somente o textarea superior pela frase configurada e confirma."""
     from controles_acompanhar import executar_acompanhamento_opcao4
-    novo = str(frase or '').strip()
-    if not novo:
+    novo = str(frase or '')
+    if not novo.strip():
         raise RuntimeError('Frase de acompanhamento vazia; nenhuma alteração realizada.')
-    return executar_acompanhamento_opcao4(driver, wait, novo)
+    return executar_acompanhamento_opcao4(driver, wait, novo, contexto=contexto, registro=registro)

@@ -18,7 +18,8 @@ class RevisaoTests(unittest.TestCase):
     def executar(self, anterior='Outro', depois='Frase', marcado=True, falha=None, inventarios=None):
         driver, wait, cb, campo, botao = (Mock() for _ in range(5))
         cb.is_selected.return_value = True
-        campo.get_attribute.side_effect = [anterior, anterior, 'Frase']
+        campo.get_dom_attribute.return_value = 'formAnalise:superior'
+        campo.get_property.side_effect = [anterior, anterior, 'Frase']
         driver.execute_script.return_value = {'valido': True}
         if falha == 'salvar': botao.click.side_effect = RuntimeError('resposta incerta')
         with contextlib.ExitStack() as st:
@@ -28,9 +29,9 @@ class RevisaoTests(unittest.TestCase):
             st.enter_context(patch.object(c, 'ler_controles', return_value=(cb, campo)))
             st.enter_context(patch.object(c, 'marcar_visual', return_value=campo))
             st.enter_context(patch.object(c, 'inventario_preservado', side_effect=inventarios or [[], [], []]))
-            st.enter_context(patch.object(sch, '_achar_primeiro_elemento_visivel', return_value=botao))
+            driver.find_elements.return_value = [botao]
             releitura=st.enter_context(patch.object(c, 'reler_apos_salvar',
-                return_value={'texto':depois,'marcado':marcado,'reabertura_confirmada':True}))
+                return_value={'texto':depois,'marcado':marcado,'controle_id':'formAnalise:superior','reabertura_confirmada':True}))
             if falha == 'releitura': releitura.side_effect = RuntimeError('sem nova renderizacao')
             with contextlib.redirect_stdout(io.StringIO()):
                 r=c.executar_acompanhamento_opcao4(driver, wait, 'Frase')
@@ -38,7 +39,7 @@ class RevisaoTests(unittest.TestCase):
 
     def test_persistencia_exige_valor_exato_checkbox_e_demais_campos(self):
         for anterior, depois, marcado, ok in [('Outro','Frase',True,True),
-                ('Frase','Frase',True,True),('Outro','Outro Frase',True,False),
+                ('Outro','Outro Frase',True,False),
                 ('Outro','Frase',False,False)]:
             with self.subTest(depois=depois, marcado=marcado):
                 r, campo, botao=self.executar(anterior, depois, marcado)
@@ -46,6 +47,15 @@ class RevisaoTests(unittest.TestCase):
                 self.assertEqual(r['salvo'], ok)
                 botao.click.assert_called_once()
                 self.assertEqual(campo.clear.called, anterior!='Frase')
+
+    def test_acompanhamento_ja_correto_e_marcado_dispensa_gravacao(self):
+        r, campo, botao = self.executar(anterior='Frase')
+        self.assertEqual(r['status'], 'operacao_dispensavel')
+        self.assertFalse(r['operacao_necessaria'])
+        self.assertFalse(r['confirmado_apos_salvar'])
+        campo.clear.assert_not_called()
+        campo.send_keys.assert_not_called()
+        botao.click.assert_not_called()
 
     def test_sem_retry_apos_salvar_ou_releitura_incerta(self):
         for falha in ('salvar','releitura'):

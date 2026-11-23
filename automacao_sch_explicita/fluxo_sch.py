@@ -1179,8 +1179,43 @@ def _conferir_cct_sch_independente_re(
 
 
 
+def _confirmar_vinculo_escrita_opcao4(driver, numero, vinculo=None, pasta_download=None):
+    from urllib.parse import parse_qs, urlsplit
+    from diagnostico_estrutura_sch import (_SCRIPT_IDENTIDADE, confirmar_identidade,
+                                          confirmar_por_visualizacao, contexto_iframe)
+
+    atual = contexto_iframe(driver)
+    efetiva = urlsplit(driver.execute_script('return window.location.href;'))
+    if efetiva.scheme != 'https' or efetiva.hostname != 'sistemasnet.anatel.gov.br' or not efetiva.path.startswith('/mosaico/sch/'):
+        raise RuntimeError('Documento ativo do iframe fora do detalhe SCH.')
+    parametros = parse_qs(efetiva.query, keep_blank_values=True)
+    if efetiva.path != atual['caminho']:
+        raise RuntimeError('Documento do iframe sem vínculo com o detalhe original.')
+    for chave in ('idRequerimento', 'codCct', 'codInstancia'):
+        esperado = atual[chave] if chave != 'idRequerimento' else [atual[chave]]
+        if esperado is not None and (len(esperado) != 1 or not esperado[0]):
+            raise RuntimeError('Identificadores ambíguos no iframe do requerimento.')
+        if parametros.get(chave) != esperado:
+            raise RuntimeError('Identificadores do documento atual divergem do iframe do requerimento.')
+    if vinculo is not None and atual != vinculo:
+        raise RuntimeError('Vínculo do iframe com o requerimento mudou; edição bloqueada.')
+
+    evidencia = driver.execute_script(_SCRIPT_IDENTIDADE) or {}
+    if evidencia.get('frame') != 'iframe':
+        raise RuntimeError('Identidade do documento do requerimento não confirmada.')
+    if evidencia.get('evidencias'):
+        confirmar_identidade(evidencia, numero)
+    elif vinculo is None:
+        if pasta_download is None:
+            raise RuntimeError('Número do requerimento não comprovado no iframe.')
+        prova = confirmar_por_visualizacao(driver, numero, pasta_download)
+        if prova.get('vinculo_iframe') != atual:
+            raise RuntimeError('Vínculo da visualização do requerimento divergiu do iframe.')
+    return atual
+
+
 def _preencher_abas_com_regras_em_analise_no_re(driver, wait, req, resumo,
-                                             simulacao=False, estado_simulacao=None):
+                                             simulacao=False, estado_simulacao=None, pasta_download=None):
     """Executa no módulo simplificado RE as MESMAS rotinas da fila Em Análise.
 
     Somente a opção 4 chama esta função. Nunca acessa Comparar Versões,
@@ -1254,18 +1289,35 @@ def _preencher_abas_com_regras_em_analise_no_re(driver, wait, req, resumo,
         return resultado
 
     def interromper(etapa, exc):
+        detalhe = getattr(exc, 'resultado_salvamento', None)
+        if detalhe:
+            etapa = {'Corrigir Minuta': 'sar_minuta', 'Acompanhar Processo': 'informacoes_adicionais'}.get(
+                detalhe.get('operacao'), etapa)
         resultado[etapa] = {"status": "erro", "erro": f"{type(exc).__name__}: {exc}"}
-        if hasattr(exc, 'resultado_salvamento') or (etapa == 'caracteristicas_tecnicas' and req.get('_salvamento_ct_pendente')):
-            resultado[etapa].update(status='resultado_indeterminado',
-                salvamento=getattr(exc, 'resultado_salvamento', req.get('_salvamento_ct_pendente')),
-                estado_servidor_indeterminado=True,
-                repetir_automaticamente=False)
+        if detalhe:
+            resultado[etapa].update(status='resultado_indeterminado', salvamento=detalhe,
+                                    estado_servidor_indeterminado=True, repetir_automaticamente=False)
+            if etapa == 'caracteristicas_tecnicas' and 'CTS' in detalhe.get('campos', ()):
+                resultado[etapa]['titulo_caracteristicas_secundarias'] = {
+                    'status': 'resultado_indeterminado', 'estado_servidor_indeterminado': True}
+                if 'Observação' not in detalhe['campos']:
+                    resultado[etapa]['observacao'] = {
+                        'status': 'sem_alteracao', 'operacao_necessaria': False,
+                        'estado_servidor_indeterminado': False}
         resultado["status"] = "erro_parcial"
         resultado["motivo"] = f"Falha na etapa {etapa}; etapas seguintes não executadas."
         print(f"[SCH][RETORNO][PREENCHIMENTO][WARN] {numero}: {resultado['motivo']} {exc}")
         return resultado
 
+    vinculo = None
+
+    def confirmar_vinculo_atual():
+        _confirmar_vinculo_escrita_opcao4(driver, numero, vinculo)
+
     def confirmar_contexto():
+        nonlocal vinculo
+        if vinculo is not None:
+            confirmar_vinculo_atual()
         # O número do requerimento não é exibido no body de todas as abas.
         # Relê a seção estruturada Dados Gerais com a rotina já utilizada
         # na abertura: a identidade precisa continuar sendo a do CCT analisado.
@@ -1277,6 +1329,8 @@ def _preencher_abas_com_regras_em_analise_no_re(driver, wait, req, resumo,
         modelo_atual = _normalizar_texto(atuais.get("modelo_sch_dados_gerais"))
         if not modelo_inicial or not modelo_atual or modelo_atual != modelo_inicial:
             raise RuntimeError("Modelos de Dados Gerais não confirmam o contexto original; edição bloqueada.")
+        if not simulacao:
+            vinculo = _confirmar_vinculo_escrita_opcao4(driver, numero, vinculo, pasta_download)
         resultado["contexto_confirmado"] = {
             "requerimento": numero, "certificado": certificado_atual,
             "modelo": atuais["modelo_sch_dados_gerais"],
@@ -1300,11 +1354,19 @@ def _preencher_abas_com_regras_em_analise_no_re(driver, wait, req, resumo,
 
     # 1) Características Técnicas: Observação + Título das Secundárias.
     try:
+        from diagnostico_estrutura_sch import normalizar_requerimento
+        from registro_escrita_opcao4 import RegistroEscrita
+        registro = RegistroEscrita(normalizar_requerimento(numero))
+        registro.verificar()
+        if req.get('_salvamento_ct_pendente'):
+            from mvp_simplificada_re import SalvamentoCTIndeterminado
+            raise SalvamentoCTIndeterminado(req['_salvamento_ct_pendente'])
         confirmar_contexto()
         caracteristicas = preencher_caracteristicas_conservadoras_re(
             driver=driver, wait=wait, req=req,
             anexos_baixados=resumo.get("anexos_baixados") or [],
-            dados_pdf=dados_pdf,
+            dados_pdf=dados_pdf, contexto=confirmar_vinculo_atual, registro=registro,
+            comparacao_cts=conferencia.get('comparacao_tabela_tecnica'),
         ) or {}
         resultado["caracteristicas_tecnicas"] = caracteristicas
         resumo["analise_rapida"] = caracteristicas
@@ -1327,7 +1389,8 @@ def _preencher_abas_com_regras_em_analise_no_re(driver, wait, req, resumo,
     try:
         confirmar_contexto()
         sar = preencher_minuta_sar_se_necessario(
-            driver=driver, wait=wait, dados_pdf=dados_pdf, preservar_existente=True
+            driver=driver, wait=wait, dados_pdf=dados_pdf, preservar_existente=True,
+            contexto=confirmar_vinculo_atual, registro=registro,
         ) or {}
         sar["modo"] = "analise_sar_cct_em_analise_re_simplificada"
         resultado["sar_minuta"] = sar
@@ -1366,13 +1429,16 @@ def _preencher_abas_com_regras_em_analise_no_re(driver, wait, req, resumo,
         informacoes = preencher_acompanhamento_seguro_re(
             driver=driver, wait=wait,
             frase=TEXTO_INFORMACOES_ADICIONAIS_ANALISE_SIMPLES,
+            contexto=confirmar_vinculo_atual, registro=registro,
         ) or {}
         resultado["informacoes_adicionais"] = informacoes
         resumo["informacoes_adicionais"] = informacoes
         resumo["preenchimento_sch"]["informacoes_adicionais"] = bool(
             informacoes.get("preenchido_automaticamente") and informacoes.get("salvo")
         )
-        if not informacoes.get("salvo") or not informacoes.get("confirmado_apos_salvar"):
+        if informacoes.get('status') != 'operacao_dispensavel' and (
+            not informacoes.get("salvo") or not informacoes.get("confirmado_apos_salvar")
+        ):
             resultado["status"] = "erro_parcial"
             resultado["motivo"] = "Não foi possível confirmar o preenchimento de Acompanhar Processo."
             return resultado
@@ -1989,7 +2055,7 @@ def executar_fluxo_sch(
                             )
                             if modo_analise_re == "analise_simplificada":
                                 _preencher_abas_com_regras_em_analise_no_re(
-                                    driver=driver, wait=wait, req=req, resumo=resumo,
+                                    driver=driver, wait=wait, req=req, resumo=resumo, pasta_download=pasta_download,
                                 )
                             else:
                                 resumo["preenchimento_analise_simplificada_re"] = {

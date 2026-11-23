@@ -313,13 +313,17 @@ def confirmar_identidade(bruto, esperado):
 
 def contexto_iframe(driver):
     from urllib.parse import urlparse, parse_qs
-    from funcoes_sch import _aguardar_iframe_detalhe
+    from selenium.webdriver.common.by import By
+    from funcoes_sch import XPATH_IFRAME_DETALHE, _aguardar_iframe_detalhe
     driver.switch_to.default_content()
     iframe = _aguardar_iframe_detalhe(driver,timeout=8)
+    if driver.find_elements(By.XPATH, XPATH_IFRAME_DETALHE) != [iframe]:
+        raise RuntimeError('Iframe do requerimento ausente ou ambíguo.')
     url = urlparse(iframe.get_attribute('src'))
-    campos = parse_qs(url.query)
+    campos = parse_qs(url.query, keep_blank_values=True)
     ids = campos.get('idRequerimento') or []
-    if url.hostname != 'sistemasnet.anatel.gov.br' or len(ids)!=1 or not ids[0].isdigit():
+    if (url.scheme != 'https' or url.hostname != 'sistemasnet.anatel.gov.br'
+            or len(ids) != 1 or not ids[0].isdigit()):
         raise RuntimeError('Iframe sem vínculo inequívoco a um ID interno de requerimento SCH.')
     driver.switch_to.frame(iframe)
     return {'caminho':url.path,'idRequerimento':ids[0],

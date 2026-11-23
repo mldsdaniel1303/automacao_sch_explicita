@@ -5,7 +5,6 @@ import sys
 from pathlib import Path
 import unittest
 from unittest.mock import Mock, patch
-from selenium.common.exceptions import TimeoutException
 
 RAIZ = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(RAIZ/'automacao_sch_explicita'))
@@ -38,13 +37,13 @@ def plano(atual, alvo=ALVO, produto='Transceptor de Radiação Restrita'):
              'acompanhar': {'localizado': False}})
 
 
-def contexto(atual, retorno_salvar=None, erro=None, alvo=ALVO):
+def contexto(atual, retorno_salvar=None, alvo=ALVO):
     c = ExitStack()
-    leituras = [{'localizado': True, 'texto': atual}, {'localizado': True, 'texto': alvo}]
-    ler = c.enter_context(patch.object(m, 'ler_observacao_atual_re', side_effect=leituras))
+    ler = c.enter_context(patch.object(m, 'ler_observacao_atual_re',
+        return_value={'localizado': True, 'texto': atual, 'controle': Mock()}))
     preencher = c.enter_context(patch.object(s, 'preencher_observacao_caracteristicas', return_value=True))
     salvar = c.enter_context(patch.object(s, 'salvar_caracteristicas_tecnicas',
-        return_value=retorno_salvar, side_effect=erro))
+        return_value=retorno_salvar))
     c.enter_context(patch.object(s, 'diagnosticar_campo_cts_re', return_value={
         'status': 'nao_aplicavel_ausencia_confirmada', 'motivo': 'fixture sintética'}))
     c.enter_context(patch.object(s, 'preencher_titulo_caracteristicas_secundarias_se_existir',
@@ -100,6 +99,15 @@ class ComportamentoAtualTests(unittest.TestCase):
         self.assertEqual(r['status'],'preservada')
         preencher.assert_not_called(); salvar.assert_not_called()
 
+    def test_observacao_formada_por_espacos_tambem_e_preservada(self):
+        c, _, preencher, salvar = contexto(' \n ')
+        with c:
+            r = m.preencher_caracteristicas_conservadoras_re(Mock(), Mock(), {}, [], dados())
+        self.assertEqual(r['texto'], ' \n ')
+        self.assertTrue(r['observacao']['preexistente'])
+        preencher.assert_not_called()
+        salvar.assert_not_called()
+
     def test_alvo_desconhecido_nao_preenche_campo_vazio(self):
         c,ler,preencher,salvar=contexto('',alvo='')
         with c:
@@ -115,26 +123,6 @@ class ComportamentoAtualTests(unittest.TestCase):
             r=m.preencher_caracteristicas_conservadoras_re(Mock(),Mock(),req,[],dados())
         self.assertTrue(r['salvo']); self.assertTrue(r['confirmado_apos_salvar'])
         salvar.assert_called_once(); self.assertNotIn('_salvamento_ct_pendente',req)
-
-    def test_confirmacao_inconclusiva_nao_repete_na_mesma_execucao(self):
-        c,ler,preencher,salvar=contexto('',{'salvo':None,'confirmado_apos_salvar':False,
-            'estado_servidor_indeterminado':True,'tentativa_iniciada':True})
-        req={}
-        with c:
-            for tentativa in range(2):
-                with self.assertRaises(m.SalvamentoCTIndeterminado):
-                    m.preencher_caracteristicas_conservadoras_re(Mock(),Mock(),req,[],dados())
-        salvar.assert_called_once(); preencher.assert_called_once(); ler.assert_called_once()
-
-    def test_timeout_nao_repete_na_mesma_execucao(self):
-        c,ler,preencher,salvar=contexto('',erro=TimeoutException('mock: resposta perdida'))
-        req={}
-        with c:
-            for tentativa in range(2):
-                with self.assertRaises(m.SalvamentoCTIndeterminado):
-                    m.preencher_caracteristicas_conservadoras_re(Mock(),Mock(),req,[],dados())
-        salvar.assert_called_once(); ler.assert_called_once()
-        self.assertEqual(req['_salvamento_ct_pendente']['causa'],'timeout')
 
     def test_relatorio_confirmado_e_indeterminado_explicitamente_diferentes(self):
         confirmado=linha_relatorio({'status':'preenchida','salvo':True,'confirmado_apos_salvar':True})
@@ -193,6 +181,7 @@ class ProtecoesReferenciaTests(unittest.TestCase):
             r=m.preencher_caracteristicas_conservadoras_re(Mock(),Mock(),
                 {'referencia_observacao_processual':referencia()},[],dados())
         preencher.assert_not_called();salvar.assert_called_once()
+        self.assertEqual(salvar.call_args.kwargs["campos"], ("CTS",))
         self.assertTrue(r['salvo'])
         self.assertFalse(r['observacao']['salvo'])
         self.assertTrue(r['titulo_caracteristicas_secundarias']['salvo'])

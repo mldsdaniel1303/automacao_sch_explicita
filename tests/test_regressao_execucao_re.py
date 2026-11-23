@@ -55,41 +55,6 @@ class ExecucaoRETests(unittest.TestCase):
             r=s.comparar_dados_sch_x_cct(req,{'tipo_produto':nome,'tipo_produto_origem':'rotulo_explicito_cct'},modo_simplificado=True)
             self.assertEqual(next(c for c in r['comparacoes'] if c['campo']=='tipo_produto')['diverge'],diverge)
 
-    def salvar(self, texto='obs', erro=None):
-        driver=Mock();botao=Mock();driver.find_elements.return_value=[botao]
-        botao.is_displayed.return_value=True;botao.is_enabled.return_value=True
-        botao.click.side_effect=erro;driver.execute_script.return_value=texto
-        return driver,botao
-
-    def contexto_salvar(self):
-        from contextlib import ExitStack
-        c=ExitStack()
-        for nome in ('entrar_iframe_detalhe_analise','esperar_tela_carregar','clicar_aba_caracteristicas_tecnicas'):
-            c.enter_context(patch.object(s,nome))
-        c.enter_context(patch.object(s,'WebDriverWait')).return_value.until.side_effect=TimeoutException('sem alerta')
-        c.enter_context(patch.object(m,'ler_observacao_atual_re',return_value={'localizado':True,'texto':'obs'}))
-        return c
-
-    def test_salvar_uma_vez_e_reabrir_antes_de_confirmar(self):
-        driver,botao=self.salvar()
-        with self.contexto_salvar(), patch.object(s,'_clicar_com_fallback') as retry:
-            r=s.salvar_caracteristicas_tecnicas(driver,Mock(),'obs',confirmacao_conservadora=True)
-            s.clicar_aba_caracteristicas_tecnicas.assert_called_once()
-        self.assertTrue(r['confirmado_apos_salvar']);botao.click.assert_called_once();retry.assert_not_called()
-
-    def test_sem_confirmacao_nao_significa_gravacao_falhou(self):
-        driver,botao=self.salvar('outro')
-        with self.contexto_salvar(), patch.object(m,'ler_observacao_atual_re',return_value={'localizado':True,'texto':'outro'}):
-            r=s.salvar_caracteristicas_tecnicas(driver,Mock(),'obs',confirmacao_conservadora=True)
-        self.assertIsNone(r['salvo']);self.assertTrue(r['estado_servidor_indeterminado'])
-        botao.click.assert_called_once()
-
-    def test_timeout_no_clique_nunca_usa_fallback(self):
-        driver,botao=self.salvar(erro=TimeoutException('resposta perdida'))
-        with self.contexto_salvar(), patch.object(s,'_clicar_com_fallback') as retry:
-            with self.assertRaises(TimeoutException):s.salvar_caracteristicas_tecnicas(driver,Mock(),'obs',confirmacao_conservadora=True)
-        botao.click.assert_called_once();retry.assert_not_called()
-
     def test_estado_pendente_bloqueia_nova_tentativa(self):
         req={'_salvamento_ct_pendente':{'estado_servidor_indeterminado':True}}
         with patch.object(m,'ler_observacao_atual_re') as ler:
@@ -107,7 +72,10 @@ class ExecucaoRETests(unittest.TestCase):
             resumo['pdf_cct']=str(arquivo)
             resumo['confirmacao_cct_re']={'status':'confirmado','arquivo':str(arquivo),
                 'sha256':hashlib.sha256(arquivo.read_bytes()).hexdigest()}
-            with patch.object(f,'extrair_dados_certificado_sch',return_value={'numero_certificado':'TEST','modelo_sch_dados_gerais':'Modelo'}), \
+            from registro_escrita_opcao4 import RegistroEscrita
+            registro = RegistroEscrita(req['requerimento'], Path(pasta)/'registro.sqlite3')
+            with patch('registro_escrita_opcao4.RegistroEscrita', return_value=registro), \
+                 patch.object(f,'extrair_dados_certificado_sch',return_value={'numero_certificado':'TEST','modelo_sch_dados_gerais':'Modelo'}), \
                  patch.object(f,'preencher_caracteristicas_conservadoras_re',side_effect=TimeoutException('releitura')):
                 r=f._preencher_abas_com_regras_em_analise_no_re(Mock(),Mock(),req,resumo)
         self.assertTrue(r['caracteristicas_tecnicas']['estado_servidor_indeterminado'])

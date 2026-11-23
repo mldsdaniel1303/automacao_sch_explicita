@@ -225,6 +225,7 @@ def preparar_guard(driver, contexto, leituras_adicionais=()):
     guard.registrar(SCRIPT_LINHAS_ANEXOS)
     guard.registrar(s.SCRIPT_LINHAS_ANEXOS_RE)
     guard.registrar(s.SCRIPT_DIAGNOSTICO_CTS)
+    guard.registrar(s._SCRIPT_CONTROLES_CT)
     guard.registrar(SCRIPT_VINCULO_DOWNLOAD)
     guard.registrar_leituras([s.baixar_anexos_da_categoria_atual])
     guard.registrar_leituras([s._texto_visivel_sch,s._clicar_aba_por_rotulo,

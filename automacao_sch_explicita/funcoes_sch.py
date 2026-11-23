@@ -9,7 +9,7 @@ from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support.ui import WebDriverWait, Select
 from selenium.webdriver.support import expected_conditions as EC
-from selenium.common.exceptions import StaleElementReferenceException
+from selenium.common.exceptions import StaleElementReferenceException, TimeoutException
 from selenium.webdriver.common.action_chains import ActionChains
 
 from utils import esperar_tela_carregar, nome_seguro
@@ -4876,7 +4876,109 @@ def _preencher_texto_em_area(driver, wait, texto, descricao, xpaths_input, xpath
 
     raise Exception(f"Não foi possível localizar o campo de texto: {descricao}")
 
-def preencher_observacao_caracteristicas(driver, wait, texto):
+# Na aba JSF, rótulo e controle podem ser irmãos na mesma linha do painel.
+_SCRIPT_CONTROLES_CT = r"""
+const norm = s => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .trim().replace(/[:\s]+$/, '').replace(/\s+/g, ' ').toLowerCase();
+const visivel = e => !!(e.getClientRects().length && getComputedStyle(e).visibility === 'visible');
+const ids = Array.from(document.querySelectorAll('[id]'));
+const unico = e => !!e.id && ids.filter(x => x.id === e.id).length === 1;
+const secaoCT = s => /^caracteristicas tecnicas(?: basicas)?$/.test(norm(s));
+const rotulos = Array.from(document.querySelectorAll('label')).filter(
+    e => norm(e.textContent) === 'observacao' && visivel(e));
+if (rotulos.length !== 1) return null;
+const associar = (label, seletor) => {
+    const linha = label.closest('tr');
+    if (linha) {
+        const candidatos = Array.from(linha.querySelectorAll('textarea,input:not([type=hidden]),select'))
+            .filter(e => e.closest('tr') === linha);
+        if (candidatos.length !== 1 ||
+            (label.hasAttribute('for') || label.control) && label.control !== candidatos[0]) return null;
+        return candidatos[0].matches(seletor) ? candidatos[0] : null;
+    }
+    return label.control?.matches(seletor) ? label.control : null;
+};
+const editavel = e => e && unico(e) && visivel(e) && !e.matches(':disabled') && !e.readOnly;
+const rotulo = rotulos[0], campo = associar(rotulo, 'textarea');
+if (!editavel(campo) || !campo.form || campo.id === 'formAnalise:descricao' ||
+    campo.closest('#retornoParaEstudoDiv,[id="formAnalise:acompanharProcessoPanel"]')) return null;
+const abaAtiva = Array.from(campo.form.querySelectorAll('button.botao-ativo,a.botao-ativo'))
+    .filter(visivel);
+let secao = null;
+let secaoJSF = false;
+for (let e = campo.parentElement; e && e !== document.body; e = e.parentElement) {
+    if (!e.contains(rotulo)) continue;
+    const aria = e.getAttribute('aria-labelledby');
+    const nome = aria && ids.filter(x => x.id === aria);
+    const cabecalho = Array.from(e.children).some(x =>
+        x.matches('legend,h1,h2,h3,h4,.ui-panel-titlebar,.ui-fieldset-legend') &&
+        visivel(x) && secaoCT(x.textContent));
+    if (cabecalho || secaoCT(e.getAttribute('aria-label')) ||
+        (nome && nome.length === 1 && secaoCT(nome[0].textContent))) {
+        secao = e;
+        break;
+    }
+    if (e.matches('span.panelGridNoBorder') && unico(e) && e.closest('.ui-panel-content') &&
+        abaAtiva.length === 1 && norm(abaAtiva[0].innerText) === 'caracteristicas tecnicas' &&
+        Array.from(e.querySelectorAll('th')).some(h => visivel(h) && /^faixa de frequencias\b/.test(norm(h.textContent)))) {
+        secao = e;
+        secaoJSF = true;
+        break;
+    }
+}
+if (!secao) return null;
+if (Array.from(secao.querySelectorAll('label')).filter(e => norm(e.textContent) === 'observacao').length !== 1)
+    return null;
+const botoes = Array.from(secao.querySelectorAll('button,a,input[type=submit],input[type=button]'))
+    .filter(b => (b.form || b.closest('form')) === campo.form && visivel(b) &&
+        !b.matches(':disabled') && b.getAttribute('aria-disabled') !== 'true' &&
+        norm(b.innerText || b.value) === 'salvar');
+const cts = Array.from(secao.querySelectorAll('label')).filter(e =>
+    /^(?:titulo\/descricao para )?caracteristicas tecnicas secundarias$/.test(norm(e.textContent)));
+const linhas_cts = cts.map(label => {
+    const e = associar(label, 'textarea,input[type=text]');
+    const grade = label.closest('table.ui-panelgrid');
+    let tabela = grade?.nextElementSibling;
+    while (tabela?.tagName === 'BR') tabela = tabela.nextElementSibling;
+    const cabecalhos = tabela?.matches('table.primefacesDataTable') && secao.contains(tabela) && visivel(tabela)
+        ? Array.from(tabela.querySelectorAll('th')).filter(visivel).map(h => h.textContent.trim()) : [];
+    const grandezas = cabecalhos.map(norm);
+    const contexto = grandezas.some(h => h.startsWith('intensidade de campo')) ? 'intensidade'
+        : grandezas.some(h => h.startsWith('potencia maxima de saida')) ? 'frequencia_potencia' : null;
+    const valido = visivel(label) && editavel(e) && e !== campo && e.form === campo.form && secao.contains(e);
+    const rows = cabecalhos.length ? Array.from(tabela.rows) : [];
+    const completo = rows.length > 1 && Array.from(rows[0].cells).every(c => c.tagName === 'TH') &&
+        rows.every(r => visivel(r) && r.closest('table') === tabela && r.cells.length === cabecalhos.length &&
+            Array.from(r.cells).every(c => visivel(c) && c.rowSpan === 1 && c.colSpan === 1 && !c.querySelector('table')));
+    return {campo: valido ? e : null, grade: grade?.id || null, contexto, cabecalhos,
+        tabela: completo ? {cabecalho: cabecalhos,
+            linhas: rows.slice(1).map(r => Array.from(r.cells).map(c => c.textContent))} : null};
+});
+const botao = botoes.length === 1 && unico(botoes[0]) &&
+    (!secaoJSF || botoes[0].parentElement.matches('div') && botoes[0].parentElement.parentElement === secao)
+    ? botoes[0] : null;
+return {campo, secao: secao.id || null, titulo: linhas_cts.length === 1 ? linhas_cts[0].campo : null,
+    linhas_cts, botao};
+"""
+
+
+def localizar_controles_caracteristicas_tecnicas(driver):
+    return driver.execute_script(_SCRIPT_CONTROLES_CT) or {}
+
+
+def preencher_observacao_caracteristicas(driver, wait, texto, *, controle_validado=None):
+    if controle_validado is not None:
+        controles = localizar_controles_caracteristicas_tecnicas(driver)
+        if controles.get('campo') != controle_validado or not controles.get('botao'):
+            raise RuntimeError('Campo Observação ou Salvar de Características Técnicas não confirmado.')
+        if controle_validado.get_property('value') != '':
+            raise RuntimeError('Observação já contém texto; conteúdo preservado.')
+        controle_validado.send_keys(texto)
+        controle_validado.send_keys(Keys.TAB)
+        from controles_acompanhar import aguardar_ajax
+        aguardar_ajax(driver, wait)
+        return controle_validado.get_property('value') == texto
+
     print(f"[SCH] Preenchendo observação técnica: {texto}")
 
     xpaths_input = [
@@ -5458,6 +5560,23 @@ SCRIPT_DIAGNOSTICO_CTS = """return {texto:document.body.innerText,
 
 def diagnosticar_campo_cts_re(driver):
     """Evidência da aba atual, sem navegação adicional nem alteração de conteúdo."""
+    controles = localizar_controles_caracteristicas_tecnicas(driver)
+    linhas = controles.get('linhas_cts') or []
+    if linhas:
+        titulo = controles.get('titulo')
+        return {
+            'status': ('localizado_confirmado' if titulo is not None else
+                       'revisar_multiplas_cts' if len(linhas) > 1 else 'revisar_identidade_campo'),
+            'localizado': titulo is not None,
+            'valor': titulo.get_property('value') if titulo is not None else None,
+            'motivo': ('Cada linha foi inventariada na sua grade. A edição automática exige '
+                       'um único título identificado, com regra técnica aplicável.'),
+            'linhas_cts': [
+                dict(linha, campo=linha['campo'].get_dom_attribute('id') if linha['campo'] is not None else None,
+                     valor_atual=linha['campo'].get_property('value') if linha['campo'] is not None else None)
+                for linha in linhas
+            ],
+        }
     evidencia=driver.execute_script(SCRIPT_DIAGNOSTICO_CTS)
     campo=_localizar_campo_titulo_caracteristicas_secundarias(driver)
     texto=_normalizar_texto_comparacao(evidencia.get('texto',''))
@@ -5478,6 +5597,80 @@ def diagnosticar_campo_cts_re(driver):
             'valor':campo.get_attribute('value') if campo and status=='localizado_confirmado' else None,
             'motivo': 'Inventário da aba técnica e rotina compartilhada de Em Análise; não confundir Especificações Complementares com título CTS.',
             'evidencia':evidencia}
+
+
+def avaliar_linhas_cts_re(linhas, tabelas_sch, comparacao, dados_pdf, req=None):
+    """Reutiliza os vínculos técnicos já comprovados, sem rodar outro comparador."""
+    from collections import Counter
+
+    def assinatura(tabela):
+        tabela = tabela or {}
+        cabecalho, valores = tabela.get('cabecalho'), tabela.get('linhas')
+        if not cabecalho or not valores or any(len(linha) != len(cabecalho) for linha in valores):
+            return None
+        return tuple(tuple(' '.join(str(c).split()) for c in linha) for linha in [cabecalho, *valores])
+
+    atuais = [assinatura(linha.get('tabela')) for linha in linhas]
+    campos = Counter(linha.get('campo') for linha in linhas)
+    ocorrencias = Counter(atuais)
+    capturadas = (tabelas_sch or {}).get('tabelas') or []
+    comparadas = (comparacao or {}).get('tabelas') or []
+    tabelas_cct = ((dados_pdf or {}).get('tabela_tecnica_cct') or {}).get('tabelas_identificadas') or []
+    referencias_cct = Counter(p.get('tabela_cct') for t in comparadas for p in t.get('partes_cct', []))
+    resultados = []
+    for ordem, (linha, atual) in enumerate(zip(linhas, atuais), 1):
+        valor = linha.get('valor_atual')
+        resultado = {k: linha.get(k) for k in ('campo', 'grade', 'contexto', 'cabecalhos')}
+        resultado.update(ordem=ordem, valor_atual=valor, preservar_existente=bool(valor),
+                         status='inconclusivo', titulo_esperado=None)
+        resultados.append(resultado)
+        campo = linha.get('campo')
+        if not campo or campos[campo] != 1:
+            resultado['motivo'] = 'Campo CTS ausente ou duplicado.'
+            continue
+        candidatas = [i for i, t in enumerate(capturadas, 1) if assinatura(t) == atual] if atual else []
+        if not atual or ocorrencias[atual] != 1 or len(candidatas) != 1:
+            resultado['motivo'] = 'Falta vínculo único da grade com a tabela SCH integral já capturada.'
+            continue
+        evidencias = [t for t in comparadas if t.get('tabela_sch') == candidatas[0]]
+        partes = evidencias[0].get('partes_cct') or [] if len(evidencias) == 1 else []
+        if len(partes) != 1:
+            resultado['motivo'] = 'Falta uma única tabela CCT associada na comparação anterior.'
+            continue
+        parte = partes[0]
+        indice = parte.get('tabela_cct')
+        prova = parte.get('comparacao') or {}
+        pares = prova.get('detalhes_correspondencias') or prova.get('correspondencias_registros') or []
+        if (not isinstance(indice, int) or not 1 <= indice <= len(tabelas_cct)
+                or referencias_cct[indice] != 1 or prova.get('divergencias')
+                or not any(p.get('correspondencia_identificada') is True for p in pares)):
+            resultado['motivo'] = 'A associação técnica anterior não comprova uma tabela documental inequívoca.'
+            continue
+        tabela_cct = tabelas_cct[indice - 1]
+        contexto = ' '.join(str(tabela_cct.get('contexto') or '').split())
+        nome = re.fullmatch(r'Funcionalidade Adicional\s+\d+\s*:\s*(.+)', contexto, re.IGNORECASE)
+        registros = [
+            registro for registro in TITULOS_CARACTERISTICAS_SECUNDARIAS
+            if nome and _normalizar_texto_comparacao(nome[1]) in {
+                _normalizar_texto_comparacao(t) for t in (registro['categoria'], *registro.get('aliases', []))}
+        ]
+        if tabela_cct.get('secao') != 'secundarias' or len(registros) != 1:
+            resultado['motivo'] = 'Falta título documental explícito e reconhecido para a tabela secundária associada.'
+            continue
+        regra = diagnosticar_titulo_caracteristicas_secundarias(
+            req, {'caracteristicas_secundarias': {'categoria': registros[0]['categoria']}},
+            {'texto': ' '.join(linha.get('cabecalhos') or [])},
+        )
+        esperado = regra.get('titulo')
+        if not esperado:
+            resultado['motivo'] = 'A regra existente de CTS não confirmou um título.'
+            continue
+        estado = ('coincidente' if _normalizar_texto_comparacao(valor) == _normalizar_texto_comparacao(esperado)
+                  else 'divergente_preservado' if valor else 'vazio_sem_edicao')
+        resultado.update(status='classificado', categoria=regra['categoria'], titulo_esperado=esperado,
+                         comparacao_titulo=estado, tabela_sch=candidatas[0], tabela_cct=indice,
+                         titulo_documental=contexto, paginas_cct=tabela_cct.get('paginas_origem') or [])
+    return resultados
 
 
 def _localizar_campo_titulo_caracteristicas_secundarias(driver, timeout=1.5):
@@ -5700,6 +5893,9 @@ def preencher_titulo_caracteristicas_secundarias_se_existir(
     wait,
     req=None,
     dados_pdf=None,
+    *,
+    contexto=None,
+    conservador=False,
 ):
     """
     Preenche ou corrige o campo opcional de características secundárias.
@@ -5713,10 +5909,8 @@ def preencher_titulo_caracteristicas_secundarias_se_existir(
     entrar_iframe_detalhe_analise(driver, wait)
     esperar_tela_carregar(driver, 0.04)
 
-    campo = _localizar_campo_titulo_caracteristicas_secundarias(
-        driver,
-        timeout=1.5,
-    )
+    campo = (localizar_controles_caracteristicas_tecnicas(driver).get('titulo') if conservador
+             else _localizar_campo_titulo_caracteristicas_secundarias(driver, timeout=1.5))
 
     if not campo:
         return {
@@ -5763,6 +5957,28 @@ def preencher_titulo_caracteristicas_secundarias_se_existir(
             "diagnostico": diagnostico,
             "contexto_sch": contexto_sch,
         }
+
+    if conservador:
+        if contexto:
+            contexto()
+        controles = localizar_controles_caracteristicas_tecnicas(driver)
+        if controles.get('titulo') != campo or not controles.get('campo'):
+            raise RuntimeError('CTS não confirmado no formulário de Características Técnicas.')
+        anterior = campo.get_property('value')
+        if _normalizar_texto_comparacao(anterior) == _normalizar_texto_comparacao(titulo):
+            return {'status': 'preservado', 'motivo': 'campo_ja_correto', 'titulo_esperado': titulo}
+        if not controles.get('botao'):
+            raise RuntimeError('Salvar de Características Técnicas não confirmado.')
+        campo.clear()
+        campo.send_keys(titulo)
+        campo.send_keys(Keys.TAB)
+        from controles_acompanhar import aguardar_ajax
+        aguardar_ajax(driver, wait)
+        if campo.get_property('value') != titulo:
+            raise RuntimeError('CTS não confere depois do preenchimento.')
+        return {'status': 'corrigido' if anterior else 'preenchido', 'preenchido': True,
+                'corrigido': bool(anterior), 'titulo_esperado': titulo,
+                'diagnostico': diagnostico, 'contexto_sch': contexto_sch}
 
     resultado = _preencher_campo_sem_apagar_se_ja_tem_valor(
         driver,
@@ -5985,13 +6201,82 @@ def preencher_caracteristicas_secundarias_retorno(
         return resultado
 
 
+def _salvar_ct_opcao4(driver, wait, texto, titulo, contexto, registro, campos):
+    from controles_acompanhar import aguardar_ajax
+
+    if contexto:
+        contexto()
+    controles = localizar_controles_caracteristicas_tecnicas(driver)
+    campo, botao = controles.get('campo'), controles.get('botao')
+    if campo is None or botao is None:
+        return {'salvo': False, 'motivo': 'botao_salvar_nao_encontrado'}
+    campo_id = campo.get_dom_attribute('id')
+    if texto is not None and campo.get_property('value') != texto:
+        raise RuntimeError('Observação não confere antes de Salvar.')
+    titulo_id = None
+    if titulo:
+        campo_cts = controles.get('titulo')
+        if campo_cts is None or campo_cts.get_property('value') != titulo:
+            raise RuntimeError('CTS não confere antes de Salvar.')
+        titulo_id = campo_cts.get_dom_attribute('id')
+
+    driver.execute_script("arguments[0].scrollIntoView({block:'center'});", botao)
+    if contexto:
+        contexto()
+    tentativa = registro.iniciar('Características Técnicas', campos) if registro else None
+    try:
+        botao.click()
+        try:
+            alerta = WebDriverWait(driver, 2).until(EC.alert_is_present())
+        except TimeoutException:
+            pass
+        else:
+            alerta.accept()
+        aguardar_ajax(driver, wait)
+        clicar_aba_dados_gerais(driver, wait)
+        clicar_aba_caracteristicas_tecnicas(driver, wait)
+        entrar_iframe_detalhe_analise(driver, wait)
+        aguardar_ajax(driver, wait)
+        wait.until(EC.staleness_of(campo))
+        if contexto:
+            contexto()
+        controles_relidos = localizar_controles_caracteristicas_tecnicas(driver)
+        relido = controles_relidos.get('campo')
+        obs_ok = (relido is not None and relido.get_dom_attribute('id') == campo_id
+                  and (texto is None or relido.get_property('value') == texto))
+        relido_cts = controles_relidos.get('titulo')
+        cts_ok = not titulo or (relido_cts is not None and relido_cts.get_dom_attribute('id') == titulo_id
+                                and relido_cts.get_property('value') == titulo)
+        if obs_ok and cts_ok:
+            if registro:
+                registro.confirmar(tentativa)
+            return {'salvo': True, 'tentativa_iniciada': True, 'confirmado_apos_salvar': True,
+                    'status_confirmacao': 'confirmado_por_releitura',
+                    'observacao_confirmada': 'Observação' in campos,
+                    'titulo_secundario_confirmado': bool(titulo)}
+    except Exception as exc:
+        return {'salvo': None, 'tentativa_iniciada': True, 'estado_servidor_indeterminado': True,
+                'status_confirmacao': 'resultado_indeterminado', 'erro': type(exc).__name__}
+    return {'salvo': None, 'tentativa_iniciada': True, 'estado_servidor_indeterminado': True,
+            'status_confirmacao': 'resultado_indeterminado'}
+
+
 def salvar_caracteristicas_tecnicas(
     driver,
     wait,
     texto_esperado="",
     titulo_secundario_esperado="",
     confirmacao_conservadora=False,
+    *,
+    contexto=None,
+    registro=None,
+    campos=None,
 ):
+    if confirmacao_conservadora:
+        return _salvar_ct_opcao4(driver, wait, texto_esperado, titulo_secundario_esperado,
+                                contexto, registro, campos if campos is not None else
+                                tuple(c for c, v in (('Observação', texto_esperado),
+                                                     ('CTS', titulo_secundario_esperado)) if v))
     entrar_iframe_detalhe_analise(driver, wait)
     esperar_tela_carregar(driver, 0.08)
 
@@ -6035,11 +6320,7 @@ def salvar_caracteristicas_tecnicas(
     print("[SCH] Salvando Características Técnicas...")
 
     driver.execute_script("arguments[0].scrollIntoView({block:'center'});", botao_salvar)
-    if confirmacao_conservadora:
-        # Um erro remoto pode ocorrer depois do envio: jamais repetir o clique.
-        botao_salvar.click()
-    else:
-        _clicar_com_fallback(driver, botao_salvar)
+    _clicar_com_fallback(driver, botao_salvar)
 
     esperar_tela_carregar(driver, 0.8)
 
@@ -6051,24 +6332,9 @@ def salvar_caracteristicas_tecnicas(
     except Exception:
         pass
 
-    if confirmacao_conservadora:
-        clicar_aba_caracteristicas_tecnicas(driver, wait)
-        entrar_iframe_detalhe_analise(driver, wait)
-
-    # Quando esta rotina for usada somente para Características Secundárias,
-    # não existe observação principal a confirmar. Nesse caso, a parte de
-    # observação já nasce como satisfeita e a confirmação geral depende apenas
-    # do título secundário.
     confirmado = not bool(str(texto_esperado or "").strip())
 
-    if texto_esperado and confirmacao_conservadora:
-        from mvp_simplificada_re import ler_observacao_atual_re
-        observacao = ler_observacao_atual_re(driver, wait)
-        confirmado = bool(observacao.get('localizado') and
-            _normalizar_texto_comparacao(observacao.get('texto', '')) ==
-            _normalizar_texto_comparacao(texto_esperado))
-
-    if texto_esperado and not confirmacao_conservadora:
+    if texto_esperado:
         try:
             entrar_iframe_detalhe_analise(driver, wait)
 
@@ -6168,9 +6434,9 @@ def salvar_caracteristicas_tecnicas(
         )
 
     return {
-        "salvo": (True if confirmado_geral else None) if confirmacao_conservadora else True,
+        "salvo": True,
         "tentativa_iniciada": True,
-        "estado_servidor_indeterminado": bool(confirmacao_conservadora and not confirmado_geral),
+        "estado_servidor_indeterminado": False,
         "status_confirmacao": "confirmado_por_releitura" if confirmado_geral else "resultado_indeterminado",
         "confirmado_apos_salvar": confirmado_geral,
         "observacao_confirmada": confirmado,
@@ -7471,13 +7737,14 @@ def _localizar_botao_salvar_minuta(driver):
 
 
 
-def _confirmar_dialogo_salvar_minuta(driver, wait, timeout=5):
+def _confirmar_dialogo_salvar_minuta(driver, wait, timeout=5, *, tentativa_unica=False):
     """
     Confirma o aviso exibido pelo SCH depois de clicar em Salvar Minuta.
 
     Suporta alert nativo e modal HTML/PrimeFaces. A ausência de confirmação
     não é tratada como erro, pois alguns requerimentos salvam diretamente.
     """
+    alerta = None
     try:
         alerta = WebDriverWait(
             driver,
@@ -7493,8 +7760,9 @@ def _confirmar_dialogo_salvar_minuta(driver, wait, timeout=5):
             "tipo": "alert",
             "mensagem": texto,
         }
-    except Exception:
-        pass
+    except Exception as exc:
+        if tentativa_unica and (alerta is not None or not isinstance(exc, TimeoutException)):
+            raise
 
     inicio = time.time()
     ultimo_erro = None
@@ -7509,6 +7777,21 @@ def _confirmar_dialogo_salvar_minuta(driver, wait, timeout=5):
         "or normalize-space(.)='OK' or normalize-space(.)='Salvar']"
         "/ancestor::*[self::button or self::a][1]",
     ]
+
+    if tentativa_unica:
+        def controle_confirmacao(_):
+            candidatos = {botao for xpath in xpaths for botao in driver.find_elements(By.XPATH, xpath)
+                          if botao.is_displayed() and botao.is_enabled()}
+            if len(candidatos) > 1:
+                raise RuntimeError('Confirmação de Salvar Minuta ambígua.')
+            return next(iter(candidatos), False)
+
+        try:
+            botao = WebDriverWait(driver, timeout).until(controle_confirmacao)
+        except TimeoutException:
+            return {'confirmado': False, 'tipo': 'sem_confirmacao_visivel'}
+        botao.click()
+        return {'confirmado': True, 'tipo': 'modal'}
 
     while time.time() - inicio < timeout:
         try:
@@ -7556,6 +7839,58 @@ def _confirmar_dialogo_salvar_minuta(driver, wait, timeout=5):
         "tipo": "nenhuma_confirmacao_exibida",
         "erro": str(ultimo_erro or ""),
     }
+
+
+def _campo_sar_opcao4(driver):
+    return driver.execute_script(r"""
+const norm = s => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim().toLowerCase();
+const visivel = e => e.getClientRects().length && getComputedStyle(e).visibility === 'visible';
+const rotulos = Array.from(document.querySelectorAll('label')).filter(e =>
+    /^especificacoes complementares\s*:?$/.test(norm(e.textContent)) && visivel(e));
+const c = rotulos.length === 1 ? rotulos[0].control : null;
+return c && c.tagName === 'TEXTAREA' && visivel(c) && c.form && c.id && !c.disabled && !c.readOnly &&
+    Array.from(document.querySelectorAll('[id]')).filter(e => e.id === c.id).length === 1 ? c : null;
+""")
+
+
+def _salvar_sar_opcao4(driver, wait, campo, texto, contexto, registro):
+    from controles_acompanhar import aguardar_ajax
+    from registro_escrita_opcao4 import EscritaIndeterminada
+
+    contexto()
+    if _campo_sar_opcao4(driver) != campo or campo.get_property('value') != texto:
+        raise RuntimeError('Campo SAR não confirmado antes de Salvar Minuta.')
+    botao = _localizar_botao_salvar_minuta(driver)
+    if botao is None or not driver.execute_script(
+        'return (arguments[0].form || arguments[0].closest("form")) === arguments[1].form;',
+        botao, campo,
+    ):
+        raise RuntimeError('Salvar Minuta não vinculado ao formulário de Especificações.')
+    campo_id = campo.get_dom_attribute('id')
+    contexto()
+    tentativa = registro.iniciar('Corrigir Minuta', ('Especificações Complementares (SAR)',))
+    try:
+        botao.click()
+        _confirmar_dialogo_salvar_minuta(driver, wait, tentativa_unica=True)
+        aguardar_ajax(driver, wait)
+        if _mensagens_erro_corrigir_minuta(driver):
+            raise RuntimeError('Mensagem do SCH impediu confirmar o salvamento da minuta.')
+        if not voltar_da_tela_corrigir_minuta(driver, wait):
+            raise RuntimeError('Retorno da minuta não confirmado.')
+        contexto()
+        clicar_corrigir_minuta(driver, wait)
+        if not abrir_secao_especificacao_minuta(driver, wait):
+            raise RuntimeError('Seção de Especificações não reabriu.')
+        aguardar_ajax(driver, wait)
+        wait.until(EC.staleness_of(campo))
+        contexto()
+        relido = _campo_sar_opcao4(driver)
+        if relido is None or relido.get_dom_attribute('id') != campo_id or relido.get_property('value') != texto:
+            raise RuntimeError('Conteúdo integral da minuta não confirmado na releitura.')
+        registro.confirmar(tentativa)
+    except Exception as exc:
+        raise EscritaIndeterminada('Corrigir Minuta', ('Especificações Complementares (SAR)',), tentativa) from exc
+    return {'salvo': True, 'confirmado_apos_salvar': True}
 
 
 def salvar_minuta_corrigida(
@@ -8900,7 +9235,8 @@ def processar_corrigir_minuta_por_regras(
     return resultado
 
 
-def preencher_minuta_sar_se_necessario(driver, wait, dados_pdf, preservar_existente=False):
+def preencher_minuta_sar_se_necessario(driver, wait, dados_pdf, preservar_existente=False,
+                                    *, contexto=None, registro=None):
     analise = analisar_sar_cct(dados_pdf)
 
     print(
@@ -8928,6 +9264,8 @@ def preencher_minuta_sar_se_necessario(driver, wait, dados_pdf, preservar_existe
     analise["frase"] = frase_sar
 
     try:
+        if registro:
+            registro.verificar()
         clicar_corrigir_minuta(driver, wait)
 
         secao_aberta = abrir_secao_especificacao_minuta(driver, wait)
@@ -8955,15 +9293,24 @@ def preencher_minuta_sar_se_necessario(driver, wait, dados_pdf, preservar_existe
         if preservar_existente:
             # Exclusivo da análise simplificada: manter especificações existentes.
             entrar_iframe_detalhe_analise(driver, wait)
-            campos = []
-            for xpath in xpaths_minuta:
-                campos = [c for c in driver.find_elements(By.XPATH, xpath)
-                          if c.is_displayed() and c.is_enabled()]
-                if campos:
-                    break
-            if len(campos) != 1:
-                raise RuntimeError("Campo da minuta não identificado univocamente.")
-            anterior = _ler_valor_campo_minuta(driver, campos[0])
+            if registro:
+                from controles_acompanhar import aguardar_ajax
+                aguardar_ajax(driver, wait)
+                contexto()
+                campo = _campo_sar_opcao4(driver)
+                if campo is None:
+                    raise RuntimeError("Campo da minuta não identificado univocamente.")
+                anterior = campo.get_property('value')
+            else:
+                campos = []
+                for xpath in xpaths_minuta:
+                    campos = [c for c in driver.find_elements(By.XPATH, xpath)
+                              if c.is_displayed() and c.is_enabled()]
+                    if campos:
+                        break
+                if len(campos) != 1:
+                    raise RuntimeError("Campo da minuta não identificado univocamente.")
+                anterior = _ler_valor_campo_minuta(driver, campos[0])
             if anterior is None:
                 raise RuntimeError("Conteúdo da minuta não pôde ser lido.")
             if _normalizar_texto_comparacao(analise["frase"]) in _normalizar_texto_comparacao(anterior):
@@ -8976,19 +9323,30 @@ def preencher_minuta_sar_se_necessario(driver, wait, dados_pdf, preservar_existe
                 return analise
             analise["frase"] = "\n".join(t for t in (anterior, analise["frase"]) if t)
 
-        preenchido = _substituir_texto_campo(
-            driver=driver,
-            wait=wait,
-            texto=analise["frase"],
-            descricao="Corrigir Minuta > Especificação > Especificações Complementares",
-            xpaths_input=xpaths_minuta,
-        )
+        if registro:
+            contexto()
+            if _campo_sar_opcao4(driver) != campo or campo.get_property('value') != anterior:
+                raise RuntimeError('Campo de Especificações mudou antes do preenchimento.')
+            campo.clear()
+            campo.send_keys(analise['frase'])
+            campo.send_keys(Keys.TAB)
+            aguardar_ajax(driver, wait)
+            resultado_salvar = _salvar_sar_opcao4(driver, wait, campo, analise['frase'], contexto, registro)
+            preenchido = True
+        else:
+            preenchido = _substituir_texto_campo(
+                driver=driver,
+                wait=wait,
+                texto=analise["frase"],
+                descricao="Corrigir Minuta > Especificação > Especificações Complementares",
+                xpaths_input=xpaths_minuta,
+            )
 
-        resultado_salvar = salvar_minuta_corrigida(
-            driver=driver,
-            wait=wait,
-            texto_esperado=analise["frase"],
-        )
+            resultado_salvar = salvar_minuta_corrigida(
+                driver=driver,
+                wait=wait,
+                texto_esperado=analise["frase"],
+            )
 
         retornou_minuta = voltar_da_tela_corrigir_minuta(driver, wait)
 
@@ -9007,11 +9365,14 @@ def preencher_minuta_sar_se_necessario(driver, wait, dados_pdf, preservar_existe
         print(f"[SCH][WARN] Não foi possível preencher a frase de SAR na minuta: {e}")
 
         try:
+            if contexto:
+                contexto()
             voltou = voltar_da_tela_corrigir_minuta(driver, wait)
         except Exception:
             voltou = False
 
-        analise["status"] = "erro"
+        analise["estado_servidor_indeterminado"] = hasattr(e, 'resultado_salvamento')
+        analise["status"] = "resultado_indeterminado" if analise["estado_servidor_indeterminado"] else "erro"
         analise["erro"] = str(e)
         analise["preenchido_automaticamente"] = False
         analise["salvo"] = False

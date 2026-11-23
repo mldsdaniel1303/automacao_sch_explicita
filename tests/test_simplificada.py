@@ -57,8 +57,7 @@ class SimplificadaTests(unittest.TestCase):
                 (eta, 'Produto não acabado', '', {'status':'revisar'}, True),
                 (rr, '', 'Existente', {'status':'preservado'}, False)]:
             with self.subTest(tipo=tipo, regra=regra, anterior=anterior), contextlib.ExitStack() as st:
-                esperado = regra or s.OBS_RADIACAO_RESTRITA
-                st.enter_context(patch.object(m, 'ler_observacao_atual_re', side_effect=[{'localizado':True,'texto':anterior}, {'localizado':True,'texto':esperado}]))
+                st.enter_context(patch.object(m, 'ler_observacao_atual_re', return_value={'localizado':True,'texto':anterior,'controle':Mock()}))
                 obs = st.enter_context(patch.object(s, 'preencher_observacao_caracteristicas', return_value=True))
                 st.enter_context(patch.object(s, 'preencher_titulo_caracteristicas_secundarias_se_existir', return_value=cts))
                 st.enter_context(patch.object(s, 'salvar_caracteristicas_tecnicas', return_value={'salvo':True,'confirmado_apos_salvar':True}))
@@ -71,7 +70,7 @@ class SimplificadaTests(unittest.TestCase):
             with self.assertRaises(RuntimeError): m.preencher_caracteristicas_conservadoras_re(None,None,{},[],{})
 
     def test_integracao_e_bloqueios(self):
-        for caso in ['ok','certificado','certificado_sem_numero','modelo','iframe','ct','sar_vazio','sar_salvamento','sar_retorno','acompanhamento']:
+        for caso in ['ok','acompanhamento_dispensavel','certificado','certificado_sem_numero','modelo','iframe','ct','sar_vazio','sar_salvamento','sar_retorno','acompanhamento']:
             with self.subTest(caso=caso), contextlib.ExitStack() as st:
                 resumo={'pdf_cct':'cct.pdf','dados_pdf':{'numero_certificado':'123'},'dados_certificado_sch':{'numero_certificado':'123'},'conferencia_sch_cct':{'status_geral':'parcial'}}
                 # Prova sintética da nova pré-condição; os bloqueios anteriores
@@ -86,14 +85,19 @@ class SimplificadaTests(unittest.TestCase):
                     resumo['dados_pdf']['numero_certificado']='---'
                     resumo['dados_certificado_sch']['numero_certificado']='???'
                 req={'requerimento':'05100/24','modelo_sch_dados_gerais':'Modelo'}
+                from registro_escrita_opcao4 import RegistroEscrita
+                st.enter_context(patch('registro_escrita_opcao4.RegistroEscrita',
+                    return_value=RegistroEscrita(req['requerimento'], Path(pasta)/'registro.sqlite3')))
+                st.enter_context(patch.object(f, '_confirmar_vinculo_escrita_opcao4', return_value={'idRequerimento':'1'}))
                 st.enter_context(patch.object(f,'extrair_dados_certificado_sch',return_value={'numero_certificado':'123','modelo_sch_dados_gerais':'Outro' if caso=='modelo' else 'Modelo'},side_effect=RuntimeError('iframe') if caso=='iframe' else None))
                 st.enter_context(patch.object(f,'preencher_caracteristicas_conservadoras_re',return_value={} if caso=='ct' else {'sem_alteracao':True}))
                 sar={} if caso=='sar_vazio' else {'status':'preenchido','preencher_frase':True,'salvo':caso!='sar_salvamento','confirmado_apos_salvar':True,'retornou_para_requerimento':caso!='sar_retorno'}
                 st.enter_context(patch.object(f,'preencher_minuta_sar_se_necessario',return_value=sar))
-                acomp=st.enter_context(patch.object(f,'preencher_acompanhamento_seguro_re',return_value={'salvo':True,'confirmado_apos_salvar':caso!='acompanhamento'}))
+                acomp=st.enter_context(patch.object(f,'preencher_acompanhamento_seguro_re',return_value={'status':'operacao_dispensavel'} if caso=='acompanhamento_dispensavel'
+                    else {'salvo':True,'confirmado_apos_salvar':caso!='acompanhamento'}))
                 r=f._preencher_abas_com_regras_em_analise_no_re(None,None,req,resumo)
-                self.assertEqual(r['status']=='concluido',caso=='ok')
-                self.assertEqual(acomp.called,caso in {'ok','acompanhamento'})
+                self.assertEqual(r['status']=='concluido',caso in {'ok','acompanhamento_dispensavel'})
+                self.assertEqual(acomp.called,caso in {'ok','acompanhamento','acompanhamento_dispensavel'})
 
     def test_acompanhamento_substitui_e_confirma(self):
         import controles_acompanhar as c
@@ -103,7 +107,7 @@ class SimplificadaTests(unittest.TestCase):
             with patch.object(c,'executar_acompanhamento_opcao4',return_value=esperado) as rotina:
                 r=m.preencher_acompanhamento_seguro_re(None,None,'Frase')
                 self.assertEqual(r['status']=='confirmado',ok)
-                rotina.assert_called_once_with(None,None,'Frase')
+                rotina.assert_called_once_with(None,None,'Frase',contexto=None,registro=None)
 
     def test_frase_vazia_nao_altera_tela(self):
         with patch.object(s,'clicar_aba_informacoes_adicionais') as abrir:

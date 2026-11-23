@@ -25,6 +25,26 @@ def tabela(freq, campo='Potência Máxima de Saída (W)', valor='0,1', **meta):
 
 
 class MultitabelasTests(unittest.TestCase):
+    def test_57_pares_sinteticos_em_tres_tabelas_reordenadas(self):
+        quantidades = [14, 26, 17]
+        tabelas = []
+        for quantidade, base in zip(quantidades, (100, 200, 400)):
+            tab = tabela('')
+            tab['linhas'] = [[f'{base + 2*i} a {base + 2*i + 1}', '0,1']
+                             for i in range(quantidade)]
+            tab['total_linhas'] = quantidade
+            tabelas.append(tab)
+        resposta = f.comparar_conjunto_tabelas_simplificado(
+            {'tabelas': tabelas}, {'tabelas_identificadas': list(reversed(tabelas))})
+        self.assertEqual(resposta['status'], 'ok')
+        self.assertEqual(resposta['divergencias'], [])
+        partes = [t['partes_cct'][0] for t in resposta['tabelas']]
+        self.assertEqual([p['tabela_cct'] for p in partes], [3, 2, 1])
+        self.assertEqual([
+            sum(par['correspondencia_identificada'] for par in p['comparacao']['correspondencias_registros'])
+            for p in partes
+        ], quantidades)
+
     def test_desdobramento_preserva_linha_original_e_faixa(self):
         from mvp_simplificada_re import expandir_faixas_explicitas_re
         t=tabela('898,5 a 901 e 907,5 a 915')
